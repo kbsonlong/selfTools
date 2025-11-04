@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"sync"
+	"sync/atomic"
 
 	"github.com/fatih/color"
 	"google.golang.org/api/gmail/v1"
@@ -28,6 +30,7 @@ type CleanupOptions struct {
 	Months     int
 	DryRun     bool
 	BatchSize  int
+	WorkerCount int
 }
 
 type CleanupResult struct {
@@ -159,7 +162,7 @@ func (c *Client) Cleanup(options CleanupOptions, progressFunc func(current, tota
 		return result, nil
 	}
 
-	if err := c.deleteMessagesInBatches(messages, options.BatchSize, progressFunc); err != nil {
+	if err := c.deleteMessagesConcurrently(messages, options.BatchSize, options.WorkerCount, progressFunc); err != nil {
 		result.Errors = append(result.Errors, err.Error())
 	}
 
@@ -167,41 +170,73 @@ func (c *Client) Cleanup(options CleanupOptions, progressFunc func(current, tota
 	return result, nil
 }
 
-func (c *Client) deleteMessagesInBatches(messages []*gmail.Message, batchSize int, progressFunc func(current, total int)) error {
+// deleteMessagesConcurrently 将消息ID分批并发调用 BatchDelete
+func (c *Client) deleteMessagesConcurrently(messages []*gmail.Message, batchSize int, workerCount int, progressFunc func(current, total int)) error {
 	if batchSize <= 0 {
 		batchSize = 100
 	}
+	if workerCount <= 0 {
+		workerCount = 10
+	}
 
 	totalMessages := len(messages)
-	deletedCount := 0
+	var deletedCount int64
 
+	// 将消息划分为批次任务
+	var jobs [][]string
 	for i := 0; i < totalMessages; i += batchSize {
 		end := min(i+batchSize, totalMessages)
 		batch := messages[i:end]
-
-		var messageIDs []string
-		var totalSize int64
-
+		ids := make([]string, 0, len(batch))
 		for _, msg := range batch {
-			messageIDs = append(messageIDs, msg.Id)
-			if details, err := c.GetMessageDetails(msg.Id); err == nil {
-				totalSize += details.Size
-			}
+			ids = append(ids, msg.Id)
 		}
-
-		if err := c.BatchDelete(messageIDs); err != nil {
-			return fmt.Errorf("删除批次 %d-%d 失败: %w", i+1, end, err)
-		}
-
-		deletedCount += len(batch)
-		if progressFunc != nil {
-			progressFunc(deletedCount, totalMessages)
-		}
-
-		time.Sleep(100 * time.Millisecond)
+		jobs = append(jobs, ids)
 	}
 
-	return nil
+	jobCh := make(chan []string, len(jobs))
+	errCh := make(chan error, workerCount)
+	var wg sync.WaitGroup
+
+	// 启动workers
+	for w := 0; w < workerCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ids := range jobCh {
+				if err := c.BatchDelete(ids); err != nil {
+					errCh <- err
+					continue
+				}
+				atomic.AddInt64(&deletedCount, int64(len(ids)))
+				if progressFunc != nil {
+					progressFunc(int(atomic.LoadInt64(&deletedCount)), totalMessages)
+				}
+				// 轻微节流，避免触发速率限制
+				time.Sleep(100 * time.Millisecond)
+			}
+		}()
+	}
+
+	// 分发任务
+	for _, j := range jobs {
+		jobCh <- j
+	}
+	close(jobCh)
+	wg.Wait()
+	close(errCh)
+
+	// 聚合错误
+	var finalErr error
+	for e := range errCh {
+		if finalErr == nil {
+			finalErr = e
+		} else {
+			finalErr = fmt.Errorf("%v; %w", finalErr, e)
+		}
+	}
+
+	return finalErr
 }
 
 func (c *Client) previewMessages(messages []*gmail.Message) {
