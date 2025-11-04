@@ -41,6 +41,7 @@ func init() {
 	cobra.OnInitialize(initConfig)
 
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "配置文件路径 (默认: $HOME/.gmail-cleaner.yaml)")
+	rootCmd.PersistentFlags().Bool("clear-credentials", false, "清除本地OAuth凭据并重新认证")
 	
 	rootCmd.CompletionOptions.DisableDefaultCmd = true
 }

@@ -61,11 +61,31 @@ func NewAuthenticator() *Authenticator {
 }
 
 func (a *Authenticator) GetClient(ctx context.Context) (*http.Client, error) {
+	// 优先尝试加载本地保存的 token
+	if a.token == nil {
+		if tok, err := a.LoadToken(); err == nil && tok != nil {
+			// 如果已过期或即将过期，尝试刷新
+			if !tok.Valid() || tok.Expiry.Before(time.Now().Add(30*time.Second)) {
+				ts := a.config.TokenSource(ctx, tok)
+				refreshed, err := ts.Token()
+				if err != nil {
+					color.Yellow("自动刷新token失败，将重新进行认证: %v", err)
+				} else {
+					_ = a.SaveToken(refreshed) // 刷新后落盘
+					tok = refreshed
+				}
+			}
+			a.token = tok
+		}
+	}
+
+	// 如果仍没有 token，则进行交互式认证，并保存新token
 	if a.token == nil {
 		token, err := a.authenticate(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("认证失败: %w", err)
 		}
+		_ = a.SaveToken(token)
 		a.token = token
 	}
 
@@ -228,7 +248,7 @@ func (a *Authenticator) LoadToken() (*oauth2.Token, error) {
 	tokenFile := filepath.Join(home, ".gmail-cleaner-token.json")
 	data, err := os.ReadFile(tokenFile)
 	if err != nil {
-		return nil, err
+		return nil, nil // 文件不存在时返回nil以触发认证流程
 	}
 
 	var token oauth2.Token

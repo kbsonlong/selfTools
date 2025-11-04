@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -38,6 +39,14 @@ func init() {
 func runCleanup(cmd *cobra.Command, args []string) error {
 	// 尝试加载配置，如果失败则使用默认配置
 	_ = config.LoadConfig()
+
+	// 如果用户指定清除凭据，则删除本地token文件
+	if clear, _ := cmd.Root().Flags().GetBool("clear-credentials"); clear {
+		home, _ := os.UserHomeDir()
+		_ = os.Remove(home + "/.gmail-cleaner-token.json")
+		_ = os.Remove(home + "/.gmail-cleaner-credentials.json")
+		utils.PrintWarning("已清除本地OAuth凭据，将在下一次操作中重新认证")
+	}
 
 	client, err := cleanup.NewClient()
 	if err != nil {
