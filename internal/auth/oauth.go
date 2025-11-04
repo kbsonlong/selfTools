@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,9 +20,7 @@ import (
 )
 
 const (
-	redirectURL  = "http://localhost:8080/callback"
-	clientID     = "YOUR_CLIENT_ID"
-	clientSecret = "YOUR_CLIENT_SECRET"
+	defaultRedirectURL = "http://localhost:8080/callback"
 )
 
 var (
@@ -37,6 +36,14 @@ type Authenticator struct {
 }
 
 func NewAuthenticator() *Authenticator {
+	// 从环境变量读取OAuth配置
+	clientID := os.Getenv("GMAIL_CLEANER_CLIENT_ID")
+	clientSecret := os.Getenv("GMAIL_CLEANER_CLIENT_SECRET")
+	redirectURL := os.Getenv("GMAIL_CLEANER_REDIRECT_URL")
+	if redirectURL == "" {
+		redirectURL = defaultRedirectURL
+	}
+
 	config := &oauth2.Config{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
@@ -64,28 +71,33 @@ func (a *Authenticator) GetClient(ctx context.Context) (*http.Client, error) {
 
 func (a *Authenticator) authenticate(ctx context.Context) (*oauth2.Token, error) {
 	color.Yellow("🔐 正在启动Gmail认证...")
-	
+
+	// 基础检查：必须提供clientID和clientSecret
+	if a.config.ClientID == "" || a.config.ClientSecret == "" {
+		return nil, fmt.Errorf("未配置OAuth凭据: 请设置环境变量 GMAIL_CLEANER_CLIENT_ID 和 GMAIL_CLEANER_CLIENT_SECRET。当前重定向URL为 %s。请在Google Cloud Console的OAuth客户端中将该URL添加到授权重定向URI。", a.config.RedirectURL)
+	}
+
 	authURL := a.config.AuthCodeURL("state-token", oauth2.AccessTypeOffline)
-	
+
 	color.Cyan("请访问以下链接进行认证:")
 	fmt.Println(authURL)
 	fmt.Println()
-	
+
 	color.Blue("正在自动打开浏览器...")
 	if err := openBrowser(authURL); err != nil {
 		color.Yellow("无法自动打开浏览器，请手动访问上面的链接")
 	}
-	
+
 	code, err := a.startCallbackServer()
 	if err != nil {
 		return nil, fmt.Errorf("启动回调服务器失败: %w", err)
 	}
-	
+
 	token, err := a.config.Exchange(ctx, code)
 	if err != nil {
-		return nil, fmt.Errorf("交换令牌失败: %w", err)
+		return nil, fmt.Errorf("交换令牌失败(可能是重定向URI或客户端配置不匹配): %w", err)
 	}
-	
+
 	color.Green("✅ 认证成功!")
 	return token, nil
 }
@@ -93,21 +105,33 @@ func (a *Authenticator) authenticate(ctx context.Context) (*oauth2.Token, error)
 func (a *Authenticator) startCallbackServer() (string, error) {
 	codeCh := make(chan string, 1)
 	errCh := make(chan error, 1)
-	
-	server := &http.Server{
-		Addr: ":8080",
+
+	// 解析重定向URL，获取端口和路径
+	u, err := url.Parse(a.config.RedirectURL)
+	if err != nil {
+		return "", fmt.Errorf("解析重定向URL失败: %w", err)
 	}
-	
-	http.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
+	path := u.Path
+	if path == "" {
+		path = "/callback"
+	}
+	port := u.Port()
+	if port == "" {
+		// 默认使用8080
+		port = "8080"
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		code := r.URL.Query().Get("code")
 		if code == "" {
 			errCh <- fmt.Errorf("未收到授权码")
 			http.Error(w, "未收到授权码", http.StatusBadRequest)
 			return
 		}
-		
+
 		codeCh <- code
-		
+
 		w.Header().Set("Content-Type", "text/html")
 		fmt.Fprintf(w, `
 			<html>
@@ -119,13 +143,18 @@ func (a *Authenticator) startCallbackServer() (string, error) {
 			</html>
 		`)
 	})
-	
+
+	server := &http.Server{
+		Addr:    ":" + port,
+		Handler: mux,
+	}
+
 	go func() {
 		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
 	}()
-	
+
 	select {
 	case code := <-codeCh:
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
