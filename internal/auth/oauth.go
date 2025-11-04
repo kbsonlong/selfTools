@@ -24,9 +24,12 @@ const (
 )
 
 var (
+	// 说明：
+	// - gmail.GmailModifyScope 允许读写与“移动到垃圾箱 (trash)”等操作，但不允许绕过垃圾箱的永久删除。
+	// - 批量永久删除(BatchDelete/Delete)需要受限范围 `https://mail.google.com/`。
+	// - 因此这里必须包含 gmail.MailGoogleComScope 才能执行批量删除。
 	scopes = []string{
-		gmail.GmailReadonlyScope,
-		gmail.GmailModifyScope,
+		gmail.MailGoogleComScope,
 	}
 )
 
